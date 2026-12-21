@@ -49,6 +49,42 @@ stop_evt = threading.Event()                 # SIGUSR2: hotkey "stop talking"
 signal.signal(signal.SIGUSR1, lambda *_: poke.set())
 signal.signal(signal.SIGUSR2, lambda *_: stop_evt.set())
 
+# ---- link to the visual (uv_ui.py listens on this UDP port; harmless if it isn't running) ----
+UI_ADDR = ("127.0.0.1", 47474)
+_ui_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+FOCUS = False
+AWAKE = True
+
+def ui(msg):
+    try:
+        _ui_sock.sendto(msg.encode(), UI_ADDR)
+    except OSError:
+        pass
+
+def set_focus(on):
+    global FOCUS
+    FOCUS = bool(on)
+    ui(f"focus:{int(FOCUS)}")
+
+FOCUS_RE = re.compile(r"^(?:(?:please|uv|hey|ok|okay) )*(?:(turn on|turn off|switch on|switch off|enable|disable|"
+                      r"start|stop|exit|enter|activate|deactivate|end) )?(?:the )?focus mode(?: (on|off))?$")
+
+def focus_command(text):
+    """'focus mode on/off' by voice. Returns a reply, or None if this isn't a focus command."""
+    t = re.sub(r"[^\w\s]", " ", text.lower())
+    m = FOCUS_RE.match(re.sub(r"\s+", " ", t).strip())
+    if not m:
+        return None
+    verb, tail = m.group(1) or "", m.group(2) or ""
+    if tail == "on" or verb in ("turn on", "switch on", "enable", "start", "enter", "activate"):
+        want = True
+    elif tail == "off" or verb in ("turn off", "switch off", "disable", "stop", "exit", "deactivate", "end"):
+        want = False
+    else:
+        want = not FOCUS
+    set_focus(want)
+    return "Focus mode on. I'll keep it short and quiet." if want else "Focus mode off. Back to my chatty self, boss!"
+
 # ---------------- personality lines ----------------
 def greet(weather=""):
     h = datetime.datetime.now().hour
@@ -165,16 +201,26 @@ def _sentences(text):
     return parts
 
 def _play_monitored(data, sr):
-    """Play audio while listening for 'stop'. Returns True if interrupted."""
+    """Play audio, listen for 'stop', and feed voice loudness to the visual. Returns True if interrupted."""
     q = queue.Queue()
     ring = collections.deque(maxlen=BARGE_FRAMES)
+    mono = data if data.ndim == 1 else data.mean(axis=1)
+    hop = max(1, sr // 25)                                   # 25 loudness values per second
+    n = len(mono) // hop
+    env = np.sqrt((mono[:n * hop].reshape(n, hop) ** 2).mean(axis=1)) if n else np.zeros(1)
+    env = np.clip(env / (np.percentile(env, 95) + 1e-6), 0, 1)
     sd.play(data, sr)
-    t_end = time.time() + len(data) / sr
-    last = 0.0
+    t_start = time.time()
+    t_end = t_start + len(data) / sr
+    last, last_idx = 0.0, -1
     try:
         with sd.RawInputStream(samplerate=SR, blocksize=FRAME, channels=1, dtype="int16",
                                callback=lambda i, f, t, s: q.put(bytes(i))):
             while time.time() < t_end + 0.1:
+                idx = int((time.time() - t_start) * 25)
+                if idx != last_idx and idx < len(env):
+                    ui(f"level:{env[idx]:.2f}")
+                    last_idx = idx
                 if stop_evt.is_set():                      # hotkey stop
                     stop_evt.clear(); sd.stop(); return True
                 try:
@@ -202,6 +248,7 @@ def say(text):
         return False
     print("UV:", text)
     stop_evt.clear()
+    ui("state:speaking")
     parts = _sentences(text)
     interrupted = False
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
@@ -215,8 +262,11 @@ def say(text):
             if _play_monitored(*audio):
                 interrupted = True
                 break
+    ui("level:0")
+    ui("state:listening")
     if interrupted:
         beep()                                             # "I stopped, I'm listening"
+    return interrupted
     return interrupted
 
 # ---------------- safety ----------------
@@ -969,12 +1019,18 @@ def _window():
         w = w[1:]
     return w
 
+def _sys():
+    if not FOCUS:
+        return SYSTEM
+    return {"role": "system", "content": SYSTEM["content"] +
+            "\nFOCUS MODE IS ON: the user is concentrating. Reply in ONE very short sentence, no jokes, no offers, no small talk."}
+
 def think(user_text):
     history.append({"role": "user", "content": user_text})
     used_tool, corrected = False, False
     forced = bool(NEEDS_TOOL.search(user_text)) and not QUESTION.match(user_text.strip())
     for _ in range(8):
-        msg = ollama.chat(model=LLM, messages=[SYSTEM] + _window(), tools=TOOLS,
+        msg = ollama.chat(model=LLM, messages=[_sys()] + _window(), tools=TOOLS,
                           options={"temperature": 0.2}).message
         if not msg.tool_calls:
             reply = re.sub(r"<think>.*?</think>", "", msg.content or "", flags=re.S).strip()
@@ -1012,42 +1068,48 @@ def welcome_back(was_asleep):
             say(w)
 
 def main():
-    global ear
+    global ear, AWAKE
     threading.Thread(target=weather_report, daemon=True).start()   # warm the weather cache
+    ui("state:idle"); ui("focus:0")
     ear = Ear()
     say(greet(weather_line()))
-    awake = True
+    AWAKE = True
     while True:
-        text = ear.listen(start_timeout=25 if awake else None)
+        ui("state:listening" if AWAKE else "state:sleep")
+        text = ear.listen(start_timeout=25 if AWAKE else None)
         if text is None:                                  # quiet too long -> sleep
-            say(random.choice(SLEEP_LINES)); awake = False; continue
+            say(random.choice(SLEEP_LINES)); AWAKE = False; continue
         if text == "__POKE__":
-            welcome_back(not awake); awake = True; continue
+            welcome_back(not AWAKE and not FOCUS); AWAKE = True; continue
         if not text:
             continue
         print("You:", text)
-        if not awake:
+        if not AWAKE:
             if not WAKE.search(text):
                 continue
             rest = WAKE.sub("", text, count=1).strip(" ,.")
-            was_asleep, awake = True, True
+            was_asleep, AWAKE = True, True
             if len(rest) < 3:
-                welcome_back(was_asleep); continue
+                welcome_back(was_asleep and not FOCUS); continue
             text = rest                                   # wake word + command in one go
         low = text.lower()
         if STOP.match(re.sub(r"[^a-z ]", "", low).strip()):
             continue                                      # "stop" while idle: just keep listening
         if re.search(r"\b(go to sleep|good ?night|sleep now)\b", low):
-            say(random.choice(SLEEP_LINES)); awake = False; continue
+            say(random.choice(SLEEP_LINES)); AWAKE = False; continue
         if re.search(r"\b(shut ?down|quit|exit) (uv|you ?v\w*)\b", low):
-            say(random.choice(BYE_LINES)); break
+            say(random.choice(BYE_LINES)); ui("state:sleep"); break
+        ui("state:thinking")
         try:
-            reply = quick_intent(text)
-            if reply is not None:
-                print(f"[direct] -> {reply[:150]}")
-                reply = flair(reply)
-            else:
-                reply = think(text)
+            reply = focus_command(text)
+            if reply is None:
+                reply = quick_intent(text)
+                if reply is not None:
+                    print(f"[direct] -> {reply[:150]}")
+                    if not FOCUS:
+                        reply = flair(reply)
+                else:
+                    reply = think(text)
             say(reply)
         except Exception as e:
             say(f"Something went wrong: {e}")
